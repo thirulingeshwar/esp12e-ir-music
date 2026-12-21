@@ -49,22 +49,14 @@
       box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
     }
 
-    .header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-      margin-bottom: 6px;
-    }
-
     h1 {
-      margin: 0;
+      margin: 0 0 6px;
       font-size: 1.25rem;
       font-weight: 700;
     }
 
     .subtitle {
-      margin: 0 0 18px;
+      margin: 0 0 16px;
       font-size: 0.85rem;
       color: var(--muted);
     }
@@ -73,14 +65,25 @@
       display: flex;
       gap: 8px;
       flex-wrap: wrap;
-      margin-bottom: 16px;
+      margin-bottom: 14px;
+    }
+
+    .hint-box {
+      font-size: 0.8rem;
+      line-height: 1.45;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: #0f172a;
+      border: 1px solid var(--border);
+      color: #cbd5e1;
+      margin-bottom: 14px;
     }
 
     .row {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 13px 0;
+      padding: 12px 0;
       border-bottom: 1px solid var(--border);
     }
 
@@ -134,13 +137,16 @@
       border-color: var(--accent-border);
     }
 
-    button:disabled {
-      opacity: 0.5;
-      cursor: not-allowed;
+    button.sound-on {
+      border-color: #16a34a;
+      background: #14532d;
+      color: #bbf7d0;
     }
 
-    .reset {
-      width: 100%;
+    .secondary-controls {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
       margin-top: 10px;
     }
 
@@ -192,14 +198,16 @@
 </head>
 <body>
   <main class="card">
-    <div class="header">
-      <h1>ESP-12E IR Music Alarm</h1>
-    </div>
-    <p class="subtitle">Live IoT dashboard connected via EMQX MQTT (WSS)</p>
+    <h1>ESP-12E IR Music Alarm</h1>
+    <p class="subtitle">Live IoT dashboard with built-in browser &amp; buzzer music</p>
 
     <div class="status-strip">
       <span id="broker-badge" class="badge warn">Broker: Connecting...</span>
       <span id="device-badge" class="badge off">Device: Waiting...</span>
+    </div>
+
+    <div id="hint-box" class="hint-box">
+      Tap <strong>Play</strong> to test music right in your browser. Once your ESP-12E connects to Wi-Fi &amp; MQTT, the IR sensor and buzzer sync automatically.
     </div>
 
     <div class="row">
@@ -212,7 +220,7 @@
     </div>
     <div class="row">
       <span class="row-label">Music</span>
-      <span id="music" class="badge off">No data</span>
+      <span id="music" class="badge off">Stopped</span>
     </div>
     <div class="row">
       <span class="row-label">Detections</span>
@@ -224,11 +232,15 @@
     </div>
 
     <div class="controls">
-      <button id="btn-auto" onclick="sendCmd('auto')" disabled>Auto</button>
-      <button id="btn-on" onclick="sendCmd('on')" disabled>Play</button>
-      <button id="btn-off" onclick="sendCmd('off')" disabled>Mute</button>
+      <button id="btn-auto" class="active" onclick="setMode('auto')">Auto</button>
+      <button id="btn-on" onclick="setMode('on')">Play</button>
+      <button id="btn-off" onclick="setMode('off')">Mute</button>
     </div>
-    <button id="btn-reset" class="reset" onclick="sendCmd('reset')" disabled>Reset Counter</button>
+
+    <div class="secondary-controls">
+      <button id="btn-sound" class="sound-on" onclick="toggleBrowserSound()">Browser Sound: ON</button>
+      <button id="btn-reset" onclick="resetCounter()">Reset Counter</button>
+    </div>
 
     <details>
       <summary>Device Topic Settings</summary>
@@ -252,6 +264,23 @@
     const BROKER_URL = 'wss://broker.emqx.io:8084/mqtt';
     const DEFAULT_TOPIC_ID = 'ir-music-94a7c2e1';
     const STORAGE_KEY = 'esp12e_ir_topic_id';
+
+    // Melody: Ode to Joy (Hz, duration ms)
+    const REST = 0;
+    const C5 = 523.25, D5 = 587.33, E5 = 659.25, F5 = 698.46, G5 = 783.99;
+    const MELODY = [
+      [E5, 280], [E5, 280], [F5, 280], [G5, 280],
+      [G5, 280], [F5, 280], [E5, 280], [D5, 280],
+      [C5, 280], [C5, 280], [D5, 280], [E5, 280],
+      [E5, 420], [D5, 140], [D5, 560],
+
+      [E5, 280], [E5, 280], [F5, 280], [G5, 280],
+      [G5, 280], [F5, 280], [E5, 280], [D5, 280],
+      [C5, 280], [C5, 280], [D5, 280], [E5, 280],
+      [D5, 420], [C5, 140], [C5, 560],
+
+      [REST, 250],
+    ];
 
     function sanitizeTopicId(value) {
       return (value || '')
@@ -277,24 +306,148 @@
     let cmdTopic = '';
     let client = null;
     let brokerConnected = false;
+    let deviceOnline = false;
+    let currentMode = 'auto';
+    let remotePlaying = false;
+
+    // ---- Web Audio API melody player ----
+    let browserSoundEnabled = true;
+    let audioCtx = null;
+    let browserPlaying = false;
+    let noteIndex = 0;
+    let noteTimer = null;
+    let activeOsc = null;
 
     const brokerBadge = document.getElementById('broker-badge');
     const deviceBadge = document.getElementById('device-badge');
+    const hintBox = document.getElementById('hint-box');
     const sensorEl = document.getElementById('sensor');
     const rawEl = document.getElementById('raw');
     const musicEl = document.getElementById('music');
     const countEl = document.getElementById('count');
     const updatedEl = document.getElementById('updated');
+    const soundBtn = document.getElementById('btn-sound');
     const topicInput = document.getElementById('topic-input');
     const topicPreview = document.getElementById('topic-preview');
-    const controlButtons = ['btn-auto', 'btn-on', 'btn-off', 'btn-reset'].map((id) =>
-      document.getElementById(id)
-    );
 
-    function setControlsEnabled(enabled) {
-      controlButtons.forEach((btn) => {
-        btn.disabled = !enabled;
+    function ensureAudioContext() {
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextClass) return null;
+      if (!audioCtx) {
+        audioCtx = new AudioContextClass();
+      }
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+      return audioCtx;
+    }
+
+    function stopBrowserMusic() {
+      if (noteTimer) {
+        clearTimeout(noteTimer);
+        noteTimer = null;
+      }
+      if (activeOsc) {
+        try {
+          activeOsc.stop();
+          activeOsc.disconnect();
+        } catch {
+          // Ignore already stopped oscillator
+        }
+        activeOsc = null;
+      }
+      browserPlaying = false;
+      noteIndex = 0;
+      renderMusicBadge();
+    }
+
+    function scheduleNextNote() {
+      if (!browserPlaying || !browserSoundEnabled) return;
+
+      const ctx = audioCtx;
+      if (!ctx || ctx.state !== 'running') {
+        if (ctx) ctx.resume().catch(() => {});
+        hintBox.innerHTML = 'Browser audio is blocked until you tap <strong>Play</strong> or <strong>Browser Sound</strong>.';
+        stopBrowserMusic();
+        return;
+      }
+
+      const [freq, ms] = MELODY[noteIndex];
+      const now = ctx.currentTime;
+
+      if (freq > 0) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(freq, now);
+
+        const playSec = (ms * 0.85) / 1000;
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(0.22, now + 0.02);
+        gain.gain.setValueAtTime(0.22, now + Math.max(0.02, playSec - 0.03));
+        gain.gain.exponentialRampToValueAtTime(0.001, now + playSec);
+
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now);
+        osc.stop(now + playSec + 0.01);
+        activeOsc = osc;
+      }
+
+      noteIndex = (noteIndex + 1) % MELODY.length;
+      noteTimer = setTimeout(scheduleNextNote, ms);
+    }
+
+    function startBrowserMusic(fromUserGesture = false) {
+      if (!browserSoundEnabled || browserPlaying) return;
+      const ctx = fromUserGesture ? ensureAudioContext() : audioCtx;
+      if (!ctx) {
+        hintBox.textContent = 'Web Audio is not supported in this browser.';
+        return;
+      }
+
+      const begin = () => {
+        if (!browserSoundEnabled || browserPlaying) return;
+        browserPlaying = true;
+        noteIndex = 0;
+        renderMusicBadge();
+        scheduleNextNote();
+      };
+
+      if (ctx.state === 'running') {
+        begin();
+      } else if (fromUserGesture) {
+        ctx.resume().then(begin).catch(() => {
+          hintBox.innerHTML = 'Tap <strong>Play</strong> again to allow music playback in your browser.';
+        });
+      } else {
+        hintBox.innerHTML = 'Tap <strong>Play</strong> or <strong>Browser Sound</strong> once to enable music in your browser.';
+      }
+    }
+
+    function renderMusicBadge() {
+      const playing = browserPlaying || remotePlaying;
+      musicEl.textContent = playing ? 'Playing' : 'Stopped';
+      musicEl.className = `badge ${playing ? 'alert' : 'off'}`;
+    }
+
+    function renderModeButtons() {
+      ['auto', 'on', 'off'].forEach((mode) => {
+        document.getElementById(`btn-${mode}`).classList.toggle('active', currentMode === mode);
       });
+    }
+
+    function toggleBrowserSound() {
+      ensureAudioContext();
+      browserSoundEnabled = !browserSoundEnabled;
+      soundBtn.textContent = browserSoundEnabled ? 'Browser Sound: ON' : 'Browser Sound: OFF';
+      soundBtn.classList.toggle('sound-on', browserSoundEnabled);
+
+      if (!browserSoundEnabled) {
+        stopBrowserMusic();
+      } else if (currentMode === 'on' || remotePlaying) {
+        startBrowserMusic(true);
+      }
     }
 
     function updateTopicStrings() {
@@ -309,12 +462,17 @@
       brokerConnected = connected;
       brokerBadge.textContent = `Broker: ${label}`;
       brokerBadge.className = `badge ${cls}`;
-      setControlsEnabled(connected);
     }
 
     function setDeviceState(online) {
+      deviceOnline = online;
       deviceBadge.textContent = online ? 'Device: Online' : 'Device: Offline';
       deviceBadge.className = `badge ${online ? 'ok' : 'off'}`;
+      if (online) {
+        hintBox.textContent = 'ESP-12E is online! Wave in front of the IR sensor or use Auto / Play / Mute.';
+      } else {
+        hintBox.innerHTML = 'ESP-12E is offline (upload <code>esp12e_ir_music.ino</code> with your 2.4 GHz Wi-Fi). You can still tap <strong>Play</strong> to hear browser music.';
+      }
     }
 
     function updateStatusUI(d) {
@@ -323,18 +481,56 @@
       sensorEl.className = `badge ${detected ? 'alert' : 'ok'}`;
 
       rawEl.textContent = d.raw || '-';
-
-      const playing = Boolean(d.playing);
-      musicEl.textContent = playing ? 'Playing' : 'Stopped';
-      musicEl.className = `badge ${playing ? 'alert' : 'off'}`;
-
       countEl.textContent = typeof d.count === 'number' ? d.count : 0;
 
-      ['auto', 'on', 'off'].forEach((mode) => {
-        document.getElementById(`btn-${mode}`).classList.toggle('active', d.mode === mode);
-      });
+      if (d.mode === 'auto' || d.mode === 'on' || d.mode === 'off') {
+        currentMode = d.mode;
+        renderModeButtons();
+      }
+
+      remotePlaying = Boolean(d.playing);
+      if (browserSoundEnabled) {
+        if (remotePlaying || currentMode === 'on') {
+          startBrowserMusic(false);
+        } else if (currentMode === 'off' || !remotePlaying) {
+          stopBrowserMusic();
+        }
+      }
+      renderMusicBadge();
 
       updatedEl.textContent = new Date().toLocaleTimeString();
+    }
+
+    function sendCmd(cmd) {
+      if (!client || !brokerConnected) return;
+      client.publish(cmdTopic, cmd, { qos: 0, retain: false });
+    }
+
+    function setMode(mode) {
+      ensureAudioContext();
+      currentMode = mode;
+      renderModeButtons();
+
+      if (mode === 'on') {
+        startBrowserMusic(true);
+      } else if (mode === 'off') {
+        stopBrowserMusic();
+      } else {
+        // Auto mode: follow live ESP-12E state
+        if (remotePlaying && browserSoundEnabled) {
+          startBrowserMusic(true);
+        } else {
+          stopBrowserMusic();
+        }
+      }
+
+      sendCmd(mode);
+    }
+
+    function resetCounter() {
+      ensureAudioContext();
+      countEl.textContent = '0';
+      sendCmd('reset');
     }
 
     function subscribeCurrentTopics() {
@@ -395,11 +591,6 @@
       });
     }
 
-    function sendCmd(cmd) {
-      if (!client || !brokerConnected) return;
-      client.publish(cmdTopic, cmd, { qos: 0, retain: false });
-    }
-
     function applyTopic(event) {
       event.preventDefault();
       const next = sanitizeTopicId(topicInput.value);
@@ -416,18 +607,16 @@
       localStorage.setItem(STORAGE_KEY, topicId);
       updateTopicStrings();
 
+      remotePlaying = false;
+      deviceOnline = false;
       deviceBadge.textContent = 'Device: Waiting...';
       deviceBadge.className = 'badge off';
       sensorEl.textContent = 'No data';
       sensorEl.className = 'badge off';
       rawEl.textContent = '-';
-      musicEl.textContent = 'No data';
-      musicEl.className = 'badge off';
       countEl.textContent = '0';
       updatedEl.textContent = '-';
-      ['auto', 'on', 'off'].forEach((mode) => {
-        document.getElementById(`btn-${mode}`).classList.remove('active');
-      });
+      stopBrowserMusic();
 
       subscribeCurrentTopics();
     }

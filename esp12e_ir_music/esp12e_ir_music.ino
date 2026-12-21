@@ -19,19 +19,24 @@ const char* TOPIC_ID = "ir-music-94a7c2e1";  // Change to your own unique ID for
 #endif
 
 const int IR_PIN = D2;      // IR Sensor OUT -> D2 (GPIO4)
-const int BUZZER_PIN = D1;  // Passive Buzzer (+) -> D1 (GPIO5), (-) -> G (GND)
+const int BUZZER_PIN = D1;  // Buzzer (+) -> D1 (GPIO5), (-) -> G (GND)
+
+// Set to false for a PASSIVE buzzer (plays musical notes).
+// Set to true for an ACTIVE buzzer (plays rhythmic beeps matching the song).
+const bool USE_ACTIVE_BUZZER = false;
 
 // Most IR obstacle sensors (FC-51 / LM393) output LOW when detecting an object.
 // If Serial Monitor shows HIGH when your hand is in front, change LOW to HIGH.
 const int IR_DETECT_LEVEL = LOW;
 
 // ---- Musical notes (Hz) ----
+// Octave 6 (1047-1568 Hz) is much louder on small 3.3V passive piezo buzzers!
 #define REST    0
-#define NOTE_C4 262
-#define NOTE_D4 294
-#define NOTE_E4 330
-#define NOTE_F4 349
-#define NOTE_G4 392
+#define NOTE_C6 1047
+#define NOTE_D6 1175
+#define NOTE_E6 1319
+#define NOTE_F6 1397
+#define NOTE_G6 1568
 
 struct Note {
   uint16_t freq;
@@ -40,15 +45,15 @@ struct Note {
 
 // Melody: Ode to Joy
 const Note MELODY[] = {
-  {NOTE_E4, 280}, {NOTE_E4, 280}, {NOTE_F4, 280}, {NOTE_G4, 280},
-  {NOTE_G4, 280}, {NOTE_F4, 280}, {NOTE_E4, 280}, {NOTE_D4, 280},
-  {NOTE_C4, 280}, {NOTE_C4, 280}, {NOTE_D4, 280}, {NOTE_E4, 280},
-  {NOTE_E4, 420}, {NOTE_D4, 140}, {NOTE_D4, 560},
+  {NOTE_E6, 280}, {NOTE_E6, 280}, {NOTE_F6, 280}, {NOTE_G6, 280},
+  {NOTE_G6, 280}, {NOTE_F6, 280}, {NOTE_E6, 280}, {NOTE_D6, 280},
+  {NOTE_C6, 280}, {NOTE_C6, 280}, {NOTE_D6, 280}, {NOTE_E6, 280},
+  {NOTE_E6, 420}, {NOTE_D6, 140}, {NOTE_D6, 560},
 
-  {NOTE_E4, 280}, {NOTE_E4, 280}, {NOTE_F4, 280}, {NOTE_G4, 280},
-  {NOTE_G4, 280}, {NOTE_F4, 280}, {NOTE_E4, 280}, {NOTE_D4, 280},
-  {NOTE_C4, 280}, {NOTE_C4, 280}, {NOTE_D4, 280}, {NOTE_E4, 280},
-  {NOTE_D4, 420}, {NOTE_C4, 140}, {NOTE_C4, 560},
+  {NOTE_E6, 280}, {NOTE_E6, 280}, {NOTE_F6, 280}, {NOTE_G6, 280},
+  {NOTE_G6, 280}, {NOTE_F6, 280}, {NOTE_E6, 280}, {NOTE_D6, 280},
+  {NOTE_C6, 280}, {NOTE_C6, 280}, {NOTE_D6, 280}, {NOTE_E6, 280},
+  {NOTE_D6, 420}, {NOTE_C6, 140}, {NOTE_C6, 560},
 
   {REST, 250}
 };
@@ -92,23 +97,40 @@ const char* modeName(Mode m) {
   }
 }
 
-void playStartupChime() {
-  const uint16_t chime[] = {NOTE_C4, NOTE_E4, NOTE_G4};
-  for (int i = 0; i < 3; i++) {
-    tone(BUZZER_PIN, chime[i]);
-    delay(150);
+void buzzerOff() {
+  if (USE_ACTIVE_BUZZER) {
+    digitalWrite(BUZZER_PIN, LOW);
+  } else {
     noTone(BUZZER_PIN);
-    delay(50);
+    digitalWrite(BUZZER_PIN, LOW);
+  }
+}
+
+void buzzerNoteOn(uint16_t freq) {
+  if (freq == 0) {
+    buzzerOff();
+    return;
+  }
+  if (USE_ACTIVE_BUZZER) {
+    digitalWrite(BUZZER_PIN, HIGH);
+  } else {
+    tone(BUZZER_PIN, freq);
+  }
+}
+
+void playStartupChime() {
+  const uint16_t chime[] = {NOTE_C6, NOTE_E6, NOTE_G6};
+  for (int i = 0; i < 3; i++) {
+    buzzerNoteOn(chime[i]);
+    delay(160);
+    buzzerOff();
+    delay(60);
   }
 }
 
 void startNote(int idx) {
   const Note& n = MELODY[idx];
-  if (n.freq > 0) {
-    tone(BUZZER_PIN, n.freq);
-  } else {
-    noTone(BUZZER_PIN);
-  }
+  buzzerNoteOn(n.freq);
   inGap = false;
   noteStartMs = millis();
   notePlayMs = (n.ms * 85UL) / 100UL;  // 85% tone, 15% gap between notes
@@ -116,7 +138,7 @@ void startNote(int idx) {
 }
 
 void stopMusic() {
-  noTone(BUZZER_PIN);
+  buzzerOff();
   isPlaying = false;
   currentNote = 0;
   inGap = false;
@@ -154,7 +176,7 @@ void updateMusic(bool triggered) {
   unsigned long elapsed = millis() - noteStartMs;
 
   if (!inGap && elapsed >= notePlayMs) {
-    noTone(BUZZER_PIN);
+    buzzerOff();
     inGap = true;
   }
 
@@ -200,12 +222,10 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
   memcpy(msg, payload, copyLen);
   msg[copyLen] = '\0';
 
-  // Trim trailing whitespace/newlines
   while (copyLen > 0 && (msg[copyLen - 1] == ' ' || msg[copyLen - 1] == '\r' || msg[copyLen - 1] == '\n')) {
     msg[--copyLen] = '\0';
   }
 
-  // Trim leading whitespace
   char* cmd = msg;
   while (*cmd == ' ' || *cmd == '\t') {
     cmd++;
@@ -251,7 +271,6 @@ void maintainConnections() {
       Serial.print(MQTT_BROKER);
       Serial.print("... ");
 
-      // LWT publishes "offline" (retained) if ESP-12E disconnects unexpectedly
       if (mqttClient.connect(clientId, onlineTopic, 0, true, "offline")) {
         Serial.println("connected!");
         mqttClient.publish(onlineTopic, "online", true);
@@ -274,17 +293,15 @@ void setup() {
 
   pinMode(IR_PIN, INPUT_PULLUP);
   pinMode(BUZZER_PIN, OUTPUT);
-  noTone(BUZZER_PIN);
+  buzzerOff();
 
   lastReading = digitalRead(IR_PIN);
   rawIr = lastReading;
   isDetected = (rawIr == IR_DETECT_LEVEL);
 
-  // Confirm buzzer + D1 pin immediately on power-up
-  Serial.println("Playing startup chime...");
+  Serial.println("Playing loud startup chime (C6-E6-G6)...");
   playStartupChime();
 
-  // Build MQTT topic strings once
   snprintf(statusTopic, sizeof(statusTopic), "esp12e/%s/status", TOPIC_ID);
   snprintf(onlineTopic, sizeof(onlineTopic), "esp12e/%s/online", TOPIC_ID);
   snprintf(cmdTopic, sizeof(cmdTopic), "esp12e/%s/cmd", TOPIC_ID);
@@ -307,7 +324,6 @@ void setup() {
 void loop() {
   maintainConnections();
 
-  // Debounced IR sensor read (40 ms)
   int reading = digitalRead(IR_PIN);
   if (reading != lastReading) {
     lastDebounceMs = millis();
